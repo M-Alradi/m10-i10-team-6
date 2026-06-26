@@ -6,7 +6,7 @@ Next.js frontend.
 
 Constraints below are the source of truth for the autograder's 422 gates.
 """
-from typing import List, Literal
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -72,3 +72,18 @@ class HealthResponse(BaseModel):
 class ReadyDetail(BaseModel):
     neo4j: str
     weaviate: str
+
+
+# --- Unified error response -----------------------------------------
+
+class ErrorDetail(BaseModel):
+    """Structured error envelope returned by all path operations on failure.
+
+    `endpoint` names the path operation so frontend and Infra-Integration
+    logs can correlate errors without parsing the URL.  `context` carries
+    any additional machine-readable fields (e.g. supported_patterns for 422
+    on /kg/query).
+    """
+    error: str
+    endpoint: str
+    context: Optional[Dict[str, Any]] = None

@@ -1,33 +1,134 @@
-# Integration 10 — four-service stack.
+# Integration 10 — four-service recipe stack.
 #
-# TODO (Infra-Integration lead): author this file.
+# Bring up:   docker compose up -d --build
+# Tear down:  docker compose down -v
+# Seed:       bash scripts/seed_neo4j.sh && bash scripts/seed_weaviate.sh
 #
-# Required services: api, web, neo4j, weaviate.
+# Health-check tool choices:
+#   neo4j    → cypher-shell  (ships in the neo4j image)
+#   weaviate → wget          (the semitechnologies image ships wget, not curl)
+#   api      → python urllib (python:3.11-slim ships neither curl nor wget)
+#   web      → node http     (node:20-slim ships neither curl nor wget)
 #
-# Per the Evaluation Methodology in integration-task-spec.md:
-# - Every service declares a healthcheck.
-# - `api.depends_on` includes both `neo4j` and `weaviate` with
-#   `condition: service_healthy`.
-# - `web.depends_on` includes `api` with `condition: service_healthy`.
-# - api build: long-form `context: .` + `dockerfile: api/Dockerfile`
-#   (NOT `build: ./api` — see reading Section 11; api container runs
-#   `uvicorn api.main:app` and needs repo-root context so package-
-#   relative imports resolve).
-# - api env: NEO4J_URI=bolt://neo4j:7687, WEAVIATE_URL=http://weaviate:8080,
-#           WEB_ORIGIN=${WEB_ORIGIN}.
-# - web NEXT_PUBLIC_API_URL=http://localhost:8000 must be a BUILD ARG
-#   (under `services.web.build.args`), not a runtime `environment:` entry.
-#   Next.js bakes NEXT_PUBLIC_* into the client bundle at build time; a
-#   runtime env var runs in the container but never reaches the browser.
-# - neo4j: image neo4j:5-community; NEO4J_dbms_memory_heap_max__size=1G,
-#          NEO4J_dbms_memory_pagecache_size=512M; named volume neo4j_data
-#          mounted at /data; healthcheck via cypher-shell.
-# - weaviate: image semitechnologies/weaviate:1.24.10; named volume
-#             weaviate_data mounted at /var/lib/weaviate;
-#             DEFAULT_VECTORIZER_MODULE=none; healthcheck via
-#             /v1/.well-known/ready.
-# - volumes block declares named neo4j_data and weaviate_data.
+# Single-dollar Compose interpolation (${VAR}) is intentional for the
+# neo4j healthcheck: Compose expands the variable at project-start using
+# the host .env file. Double-dollar ($$VAR) would defer expansion to the
+# container shell, where NEO4J_USER / NEO4J_PASSWORD are not exported and
+# the healthcheck would silently authenticate as the empty user.
 
-services: {}
+services:
 
-volumes: {}
+  # -----------------------------------------------------------------------
+  # Neo4j — graph database
+  # -----------------------------------------------------------------------
+  neo4j:
+    image: neo4j:5-community
+    ports:
+      - "7687:7687"   # Bolt (driver connection)
+      - "7474:7474"   # HTTP browser UI
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD}
+      NEO4J_dbms_memory_heap_max__size: 1G
+      NEO4J_dbms_memory_pagecache_size: 512M
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: >
+        ["CMD", "cypher-shell",
+         "-u", "${NEO4J_USER}",
+         "-p", "${NEO4J_PASSWORD}",
+         "RETURN 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # -----------------------------------------------------------------------
+  # Weaviate — vector store
+  # -----------------------------------------------------------------------
+  weaviate:
+    image: semitechnologies/weaviate:1.24.10
+    ports:
+      - "8080:8080"
+    environment:
+      QUERY_DEFAULTS_LIMIT: "20"
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: /var/lib/weaviate
+      DEFAULT_VECTORIZER_MODULE: none   # embeddings provided externally
+    volumes:
+      - weaviate_data:/var/lib/weaviate
+    healthcheck:
+      # wget ships in the semitechnologies image; curl does not.
+      test: ["CMD", "wget", "--spider", "--tries=1",
+             "http://localhost:8080/v1/.well-known/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # -----------------------------------------------------------------------
+  # API — FastAPI / uvicorn
+  # -----------------------------------------------------------------------
+  api:
+    build:
+      # Repo-root context so `uvicorn api.main:app` resolves the
+      # package-relative imports correctly (api/ becomes a Python package).
+      context: .
+      dockerfile: api/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      WEAVIATE_URL: http://weaviate:8080
+      NEO4J_USER: ${NEO4J_USER}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      weaviate:
+        condition: service_healthy
+    healthcheck:
+      # python:3.11-slim has no curl/wget; use stdlib urllib.
+      test: >
+        ["CMD", "python", "-c",
+         "import urllib.request, sys; r=urllib.request.urlopen('http://localhost:8000/readyz', timeout=4); sys.exit(0 if r.status==200 else 1)"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      # Cold boot downloads spaCy model + flan-t5-base (~4 min on empty cache).
+      start_period: 180s
+
+  # -----------------------------------------------------------------------
+  # Web — Next.js frontend
+  # -----------------------------------------------------------------------
+  web:
+    build:
+      context: ./web
+      args:
+        # NEXT_PUBLIC_* variables are baked into the client bundle at
+        # build time by Next.js — they must be build args, not runtime
+        # environment entries. The browser cannot resolve the service name
+        # "api"; it must use the host-facing port.
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      # node:20-slim ships neither curl nor wget; use Node's stdlib http.
+      test: >
+        ["CMD", "node", "-e",
+         "require('http').get('http://localhost:3000', r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+# -------------------------------------------------------------------------
+# Named volumes — survive container replacement; removed on `down -v`
+# -------------------------------------------------------------------------
+volumes:
+  neo4j_data:
+  weaviate_data:

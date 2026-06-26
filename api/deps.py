@@ -7,6 +7,8 @@ embedder) that were constructed once in `main.lifespan` and stored on
 """
 from fastapi import Request
 
+from .settings import Settings
+
 
 async def get_session(request: Request):
     """Yield a short-lived Neo4j session from the process-scoped driver."""
@@ -39,3 +41,14 @@ def get_embedder(request: Request):
     `vectorizer=none` Weaviate class.
     """
     return request.app.state.embedder
+
+
+def get_settings(request: Request) -> Settings:
+    """Return the process-scoped Settings instance.
+
+    Constructed once in `lifespan` and stored on `app.state.settings`.
+    Inject via `Depends(get_settings)` wherever env-derived config is
+    needed inside a path operation — do not call `os.environ` directly
+    in handlers.
+    """
+    return request.app.state.settings
